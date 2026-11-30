@@ -68,6 +68,7 @@ extern void hakios_mic_quiesce(void);
 extern void hakios_ufs_quiesce(void);
 extern void alioth_display_quiesce(void);      /* bsd/dev/alioth_dsi.c (Redmi K40 overlay) */
 extern void alioth_mdm_quiesce(void);          /* bsd/dev/alioth_mdm.c (Redmi K40 overlay) */
+extern void hakios_otg_quiesce(void);          /* bsd/dev/hakios.otg.c (Redmi K40 overlay) */
 extern void hakios_usb_quiesce(void);          /* bsd/dev/hakios.usb.c (Redmi K40 overlay) */
 extern void hakios_var_save_on_return(void);   /* bsd/dev/hakios.ufs.c: the data volume into the flash */
 void loader_checkpoint(uint64_t n);
@@ -412,6 +413,7 @@ loader_return(void)
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
 	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */
 	hakios_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
+	hakios_otg_quiesce();          /* USB host mode (otg=N): what the port did, said again */
 	hakios_usb_quiesce();          /* the USB controller stopped, if this kernel drove it (usb=2): the loader restarts its link */
 	alioth_display_quiesce();     /* the display engine on the UEFI's framebuffer again, unscaled, for the loader's picture */
 	/*

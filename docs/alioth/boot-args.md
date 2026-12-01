@@ -105,6 +105,16 @@ there), Increase Contrast on, Color White. Settings stay changeable, until the n
 | `bt_rpa=1` | 1 (default: off) | an earlier try, replaced by `bt_vsc`: before each LE Create Connection that uses the random address, LE Set Random Address with bluetoothd's own (the host's bytes reassembled into whole packets) | 11-30: not the cause; with `bt_vsc` it has nothing left to do |
 | `bt_hid_test=1` | 1, with `bt_hid` (default: off) | a diagnostic without a radio: bluetoothd makes a pretend keyboard and mouse and, every 30 s from 120 s after its start, 12 times, types "hakios" and moves the pointer; backboardd logs its pointer controller's motion | 11-30: the keys reached Spotlight, the pointer's model moved (runs 120418, 142703) |
 
+## USB host mode (OTG)
+
+Wired keyboards and mice through a USB-C adapter or a hub: work in progress (2026-12-01), in steps, each a level of
+`otg=N`. Only the first step is written so far: it looks and writes nothing, so nothing on the port gets power.
+
+| boot-arg | values | what it does | measured |
+|---|---|---|---|
+| `otg=1` | 1 (default: off; 2 and up act as 1 for now) | a read-only look at what host mode needs: which system may write the PMIC's DCDC (the OTG boost), USB input, Type-C and PD PHY channels, the controller's xHCI capability registers, then the Type-C port, the boost, the USB input and the controller whenever they change (every 250 ms), said again at the run's end | 12-01 (run 114714): all four channels are ours (system 0). The port is set to sink only (Type-C mode 0x02), so an adapter, a keyboard, a mouse or a hub on it is not seen at all (CC open, VBUS 0 V). The boost is off, its limit 2000 mA, switched by the Type-C hardware (OTG_CFG 0x22). xHCI 1.10: 64 slots, 3 interrupters, port 1 USB 2.0, port 2 USB 3.1, 2 scratchpads, 64-byte contexts. Android charged afterwards as before |
+| `otg_xhci=0` | 0 (default: read) | with `otg=1`: the xHCI registers are left unread | |
+
 ## CPU and temperature
 
 | boot-arg | values (default: off) | what it does | measured |

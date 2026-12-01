@@ -122,7 +122,8 @@ IOS_JOBS=${JOBS-"
 "}
 # iOS's own Wi-Fi daemon, for Settings to have a Wi-Fi to show: the kernel answers it in
 # bsd/dev/hakios.apple80211.c. With the radio (wifi=1) Settings then shows Wi-Fi on, the network joined and the
-# networks the radio hears. NOT FINISHED: a network cannot be joined from Settings yet.
+# networks the radio hears. Scans and associations use the Apple80211 station queue; see
+# devices/redmi-k40/tools/test-wifi-settings.py and docs/alioth/wifi-settings.md for validation.
 # It is in by default now, because it costs nothing where there is no radio at all: in QEMU it comes up, talks
 # to itself about country codes and sits there -- 114 processes started against 119 without it, no crash, never
 # restarted -- and it answers what the rest of the system keeps asking for anyway. com.apple.wifi.manager, which
@@ -618,12 +619,12 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
 	# so not in the repository; it goes where the firmware goes and the kernel reads it there (wifi_join=1)
 	rm -f root/fw/network
 	# SHARE=1: leave it out, for an image that is going to somebody else -- it is a passphrase
-	if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
+	if [ "${INCLUDE_WIFI_NETWORK:-1}" != 0 ] && [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
 fi
 # The QCA6390 phones (Redmi K40, Mi 10) join fw/network too (umi_wifi.c -> hakios_wifi_join_file()), and have no
 # wpss.mdt: the network goes in all the same (not with SHARE=1). The access point may know the phone only by the
 # randomized address Android uses for it (Settings > Wi-Fi > the network): fw-wifi/mac should be that one.
-if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ] && [ ! -f root/fw/network ]; then
+if [ "${INCLUDE_WIFI_NETWORK:-1}" != 0 ] && [ -z "$SHARE" ] && [ -f ../fw-wifi/network ] && [ ! -f root/fw/network ]; then
 	mkdir -p root/fw
 	install -m 0600 ../fw-wifi/network root/fw/network
 fi

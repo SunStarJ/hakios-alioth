@@ -120,7 +120,7 @@ mkdir -p "$OUT/fw-board"
 D="$OUT/fw-board/runtime-fdt.dtb"
 "${A[@]}" exec-out "su -c 'cat /sys/firmware/fdt'" > "$D" 2> /dev/null || true
 if [ "$(head -c 4 "$D" 2> /dev/null | od -An -tx1 | tr -d ' \n')" = "d00dfeed" ]; then
-	echo "  the device tree ($(($(stat -c %s "$D") >> 10)) KB) -> $D"
+	echo "  the device tree ($(($(wc -c < "$D") >> 10)) KB) -> $D"
 else
 	rm -f "$D"
 	echo "pull-firmware: the phone's /sys/firmware/fdt could not be read: the built-in regions are used" >&2

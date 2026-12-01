@@ -41,6 +41,8 @@ jobs:
           sudo tar -xJf /tmp/7z.tar.xz -C /usr/local/bin 7zz
           sudo ln -sf /usr/local/bin/7zz /usr/local/bin/7z
           7z | head -2
+      - name: Wi-Fi Settings control-path regressions
+        run: CC=clang python3 devices/redmi-k40/tools/test-wifi-settings.py
       - name: theos (its Linux toolchain and the iOS 16.5 SDK)
         run: |
           T=$HOME/theos

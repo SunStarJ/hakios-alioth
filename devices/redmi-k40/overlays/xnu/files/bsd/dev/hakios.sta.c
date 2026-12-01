@@ -46,6 +46,8 @@ static bool sta_on;                             /* the radio's power, as last as
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
+static bool asked_join_report;
+static uint64_t intent;                       /* changes when the caller replaces/cancels a connection */
 static struct hakios_sta_scan asked_scan_what;
 static struct hakios_sta_join asked_join_what;
 static struct hakios_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
@@ -56,6 +58,8 @@ static unsigned standing_count, standing_index;
 
 static struct hakios_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
+static struct hakios_sta_bss *scanned;         /* built privately, published only when the scan completes */
+static unsigned scanned_count;
 static struct hakios_sta_channel channels[CHANNELS_MOST];
 static unsigned channel_count;
 
@@ -116,11 +120,8 @@ hakios_sta_retrying(void)
 static void
 heard_one(const struct hakios_sta_bss *bss, __unused void *context)
 {
-	/* (only the thread writes the list, and it reads the count without the lock) */
-	if (heard_count < HEARD_MOST) {
-		lck_mtx_lock(&sta_lock);
-		heard[heard_count++] = *bss;
-		lck_mtx_unlock(&sta_lock);
+	if (scanned_count < HEARD_MOST) {
+		scanned[scanned_count++] = *bss;
 	}
 }
 
@@ -133,6 +134,8 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 	for (;;) {
 		const struct hakios_sta_ops *ops;
 		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false;
+		bool report_join = false;
+		uint64_t this_intent;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
@@ -144,6 +147,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 					if (!retry_blocked && standing.ssid_length != 0 && sta_on) {
 						asked_join_what = standing;
 						asked_join = true;
+						asked_join_report = false;
 					}
 					continue;
 				}
@@ -153,6 +157,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 		ops = sta_ops;
+		this_intent = intent;
 		/* one thing at a time, in the order that makes sense when several wait */
 		if (asked_power) {
 			power = true;
@@ -163,6 +168,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			asked_leave = false;
 		} else if (asked_join) {
 			do_join = true;
+			report_join = asked_join_report;
 			join = asked_join_what;
 			bzero(&asked_join_what, sizeof(asked_join_what));
 			asked_join = false;
@@ -189,9 +195,10 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			}
 			hakios_apple80211_event(HAKIOS_STA_POWER, error == 0 ? power_on : !power_on);
 			lck_mtx_lock(&sta_lock);
-			if (error == 0 && power_on && standing.ssid_length != 0 && !asked_join) {
+			if (error == 0 && power_on && sta_on && this_intent == intent && standing.ssid_length != 0 && !asked_join) {
 				asked_join_what = standing;
 				asked_join = true;
+				asked_join_report = false;
 			}
 			lck_mtx_unlock(&sta_lock);
 		} else if (leave) {
@@ -213,24 +220,42 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				error = ETIMEDOUT;
 				hakios_wifi_tell("wifi: TEST: this join fails without being tried (wifi_test_fail; %u more)\n", test_left);
 			} else {
+				struct hakios_sta_state *before = kalloc_data(sizeof(*before), Z_WAITOK | Z_ZERO);
+				if (before != NULL) {
+					ops->state(before);
+					if (before->phase == HAKIOS_STA_JOINED && ops->leave() == 0) {
+						/* Publish the old link going down before the new association, including failed switches. */
+						hakios_apple80211_event(HAKIOS_STA_LINK, 0);
+					}
+					kfree_data(before, sizeof(*before));
+				}
 				error = ops->join(&join);
 			}
-			hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, error);
-			if (error == 0) {
-				hakios_apple80211_event(HAKIOS_STA_LINK, 1);
-			}
 			lck_mtx_lock(&sta_lock);
+			/* A slower join must not replace a newer Settings selection, or an off/forget request. */
+			bool current = this_intent == intent && sta_on;
+			if (error == 0 && current && report_join) {
+				standing = join;
+				/* The successful Settings selection replaces the boot file's rotation. */
+				bzero(standings, sizeof(standings));
+				standing_count = standing_index = 0;
+			}
 			/* (still the standing network after the join, unless somebody has asked for another meanwhile) */
 			was_standing = standing.ssid_length != 0 && join.ssid_length == standing.ssid_length &&
 			    memcmp(join.ssid, standing.ssid, join.ssid_length) == 0;
 			bzero(&join, sizeof(join));
 			/* a join that did not come through (a wrong passphrase) leaves things as they were: the standing network again */
-			if (error != 0 && fallback.ssid_length != 0 && !asked_join && !asked_leave && !asked_power) {
+			if (current && error != 0 && fallback.ssid_length != 0 && !asked_join && !asked_leave && !asked_power) {
 				standing = asked_join_what = fallback;
 				asked_join = true;
+				asked_join_report = false;
 			}
-			bzero(&fallback, sizeof(fallback));
-			if (error == 0) {
+			if (current) {
+				bzero(&fallback, sizeof(fallback));
+			}
+			if (!current) {
+				/* The queued request owns the next transition. */
+			} else if (error == 0) {
 				if (was_standing && retry_count != 0) {
 					hakios_wifi_tell("wifi: the standing network is joined, at try %u\n", retry_count + 1);
 				}
@@ -261,12 +286,26 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 			lck_mtx_unlock(&sta_lock);
+			if (current) {
+				hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, error);
+			}
+			if (current && error == 0) {
+				hakios_apple80211_event(HAKIOS_STA_LINK, 1);
+			}
 		} else if (do_scan) {
 			error = ops->scan(&scan);
+			scanned_count = 0;
+			if (error == 0) {
+				ops->heard(heard_one, NULL);
+			}
 			lck_mtx_lock(&sta_lock);
-			heard_count = 0;
+			if (error == 0) {
+				struct hakios_sta_bss *previous = heard;
+				heard = scanned;
+				scanned = previous;
+				heard_count = scanned_count;
+			}
 			lck_mtx_unlock(&sta_lock);
-			ops->heard(heard_one, NULL);
 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
 		}
 
@@ -287,6 +326,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	if (ops == NULL) {
 		lck_mtx_lock(&sta_lock);
 		sta_ops = NULL;
+		intent++;
 		asked_power = asked_scan = asked_join = asked_leave = false;
 		retry_at = 0;
 		while (sta_calls || sta_reads != 0) {
@@ -296,10 +336,13 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 		lck_mtx_unlock(&sta_lock);
 		return;
 	}
+	if (scanned == NULL) {
+		scanned = kalloc_data(HEARD_MOST * sizeof(*scanned), Z_WAITOK | Z_ZERO);
+	}
 	if (heard == NULL) {
 		heard = kalloc_data(HEARD_MOST * sizeof(*heard), Z_WAITOK | Z_ZERO);
 	}
-	if (heard == NULL) {
+	if (heard == NULL || scanned == NULL) {
 		hakios_wifi_tell("wifi: no memory for what a scan hears: nobody can ask the radio for a network\n");
 		return;
 	}
@@ -416,11 +459,14 @@ hakios_sta_ask_power(bool on)
 		return ENXIO;
 	}
 	sta_on = on;
+	intent++;
 	asked_power = true;
 	asked_power_on = on;
 	retry_blocked = false;
 	if (!on) {
 		asked_scan = asked_join = asked_leave = false;
+		bzero(&asked_join_what, sizeof(asked_join_what));
+		bzero(&fallback, sizeof(fallback));
 		retry_at = 0;
 	}
 	lck_mtx_unlock(&sta_lock);
@@ -446,14 +492,21 @@ hakios_sta_ask_scan(const struct hakios_sta_scan *what)
 int
 hakios_sta_ask_join_standing(const struct hakios_sta_join *what)
 {
-	int error = hakios_sta_ask_join(what);
-
 	lck_mtx_lock(&sta_lock);
-	if (error == 0) {
-		standing = *what;
+	if (sta_ops == NULL || !sta_on) {
+		int error = sta_ops == NULL ? ENXIO : ENETDOWN;
+		lck_mtx_unlock(&sta_lock);
+		return error;
 	}
+	standing = asked_join_what = *what;
+	intent++;
+	asked_join = true;
+	asked_join_report = false;
+	asked_leave = retry_blocked = false;
+	retry_at = 0;
 	lck_mtx_unlock(&sta_lock);
-	return error;
+	thread_wakeup((event_t)&sta_ops);
+	return 0;
 }
 
 int
@@ -466,11 +519,23 @@ hakios_sta_ask_join_standing_list(const struct hakios_sta_join *list, unsigned c
 		count = HAKIOS_STA_STANDING_MOST;
 	}
 	lck_mtx_lock(&sta_lock);
+	if (sta_ops == NULL || !sta_on) {
+		int error = sta_ops == NULL ? ENXIO : ENETDOWN;
+		lck_mtx_unlock(&sta_lock);
+		return error;
+	}
 	memcpy(standings, list, count * sizeof(standings[0]));
 	standing_count = count;
 	standing_index = 0;
+	standing = asked_join_what = standings[0];
+	intent++;
+	asked_join = true;
+	asked_join_report = false;
+	asked_leave = retry_blocked = false;
+	retry_at = 0;
 	lck_mtx_unlock(&sta_lock);
-	return hakios_sta_ask_join_standing(&standings[0]);
+	thread_wakeup((event_t)&sta_ops);
+	return 0;
 }
 
 int
@@ -484,9 +549,12 @@ hakios_sta_ask_join(const struct hakios_sta_join *what)
 	if (standing.ssid_length != 0) {
 		fallback = standing;
 	}
-	bzero(&standing, sizeof(standing));     /* (whoever asks for a network now has the say) */
+	intent++;
+	retry_at = 0;
+	/* Keep the last successful network until this selection succeeds (including an off/on while joining). */
 	asked_join_what = *what;
 	asked_join = true;
+	asked_join_report = true;
 	asked_leave = false;
 	retry_blocked = false;
 	lck_mtx_unlock(&sta_lock);
@@ -503,9 +571,13 @@ hakios_sta_ask_leave(void)
 		return ENXIO;
 	}
 	asked_leave = true;
+	intent++;
 	asked_join = false;
 	bzero(&asked_join_what, sizeof(asked_join_what));
 	bzero(&fallback, sizeof(fallback));
+	bzero(&standing, sizeof(standing));
+	bzero(standings, sizeof(standings));
+	standing_count = standing_index = 0;
 	retry_blocked = true;                   /* (left on purpose: not joined again until asked) */
 	retry_at = 0;
 	lck_mtx_unlock(&sta_lock);

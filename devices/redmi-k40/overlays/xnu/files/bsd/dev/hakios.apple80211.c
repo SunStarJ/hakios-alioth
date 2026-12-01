@@ -237,6 +237,7 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+static bool join_pending;                      /* only the caller's association owns its completion result */
 static bool assoc_told;                         /* event 9 has been posted for the 802.1X join under way (on association) */
 static uint8_t country[3];                      /* wifi_answers=1: the country code wifid set last (not told to the radio) */
 static bool country_set;
@@ -516,7 +517,8 @@ get(struct apple80211req *request)
 	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase -- or as asked */
 		struct {
 			uint32_t version, lower, upper, extended;
-		} answer = { .version = 1, .lower = 1, .upper = enterprise(state->auth_upper) ? state->auth_upper : 8 };
+		} answer = { .version = 1, .lower = 1, .upper = enterprise(state->auth_upper) ? state->auth_upper :
+			    (state->bss.capability & 0x10) ? 8 : 0 };
 
 		error = !there ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
@@ -551,10 +553,12 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
-	if (asked->ssid_length <= sizeof(what->ssid)) {
-		what->ssid_length = (uint8_t)asked->ssid_length;
-		memcpy(what->ssid, asked->ssid, asked->ssid_length);
+	if (asked->ssid_length > sizeof(what->ssid) || asked->channel_count > 400 || asked->name_count > 10) {
+		error = EINVAL;
+		goto out;
 	}
+	what->ssid_length = (uint8_t)asked->ssid_length;
+	memcpy(what->ssid, asked->ssid, asked->ssid_length);
 	what->passive = asked->scan_type == 2;
 	what->dwell_ms = asked->dwell_ms;
 	/* (more channels than there is room to name: every channel) */
@@ -573,9 +577,6 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
-		lck_mtx_lock(&apple80211_lock);
-		result_next = 0;
-		lck_mtx_unlock(&apple80211_lock);
 		error = hakios_sta_ask_scan(what);
 	}
 out:
@@ -621,7 +622,7 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked->key_length == 0 && enterprise(asked->auth_upper)) {
 		what->security = HAKIOS_STA_WPA2_8021X;         /* (the key comes later, from eapolclient: set_key()) */
 		strlcat(said, " (802.1X)", said_size);
-	} else if (asked->key_length == 0) {
+	} else if (asked->key_length == 0 && asked->auth_upper == 0) {
 		what->security = HAKIOS_STA_OPEN;
 	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
 		what->security = HAKIOS_STA_WPA2_PSK;
@@ -636,8 +637,15 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	lck_mtx_lock(&apple80211_lock);
 	join_result = 0;
+	join_pending = true;
+	assoc_told = false;
 	lck_mtx_unlock(&apple80211_lock);
 	error = hakios_sta_ask_join(what);
+	if (error != 0) {
+		lck_mtx_lock(&apple80211_lock);
+		join_pending = false;
+		lck_mtx_unlock(&apple80211_lock);
+	}
 out:
 	if (asked != NULL) {
 		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
@@ -686,6 +694,15 @@ out:
 	return error;
 }
 
+static void
+cancel_association(void)
+{
+	lck_mtx_lock(&apple80211_lock);
+	join_pending = assoc_told = false;
+	join_result = 0;
+	lck_mtx_unlock(&apple80211_lock);
+}
+
 static int
 set(const struct apple80211req *request, char *said, size_t said_size)
 {
@@ -696,8 +713,13 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		return set_key(request, said, said_size);
 	case 89:                                /* eapolclient: forget the PMKs cached -- there are none */
 		return 0;
-	case 22:                                /* leave the network */
-		return hakios_sta_ask_leave();
+	case 22: {                              /* leave the network */
+		int error = hakios_sta_ask_leave();
+		if (error == 0) {
+			cancel_association();
+		}
+		return error;
+	}
 	case 19: {                              /* the radio's power */
 		struct {
 			uint32_t version, radios, state[4];
@@ -708,7 +730,11 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 			return request->req_len < sizeof(asked) ? EINVAL : error;
 		}
 		snprintf(said, said_size, " (power: %s)", asked.state[0] ? "on" : "off");
-		return hakios_sta_ask_power(asked.state[0] != 0);
+		error = hakios_sta_ask_power(asked.state[0] != 0);
+		if (error == 0 && asked.state[0] == 0) {
+			cancel_association();
+		}
+		return error;
 	}
 	case 10:
 		return set_scan(request, said, said_size);
@@ -804,6 +830,12 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		bool told;
 
 		lck_mtx_lock(&apple80211_lock);
+		if (!join_pending && !assoc_told) {
+			/* A background WPA2 retry/fallback has no pending association in wifid. */
+			lck_mtx_unlock(&apple80211_lock);
+			break;
+		}
+		join_pending = false;
 		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
 		told = assoc_told;
 		assoc_told = false;
@@ -899,6 +931,13 @@ hakios_apple80211_ioctl(u_long command, void *data)
 
 	if (command != SIOCSA80211 && command != SIOCGA80211) {
 		return EOPNOTSUPP;
+	}
+	/* Every supported request belongs to the single Wi-Fi interface; reject invalid user buffers early. */
+	if (memcmp(request->req_if_name, "en0\0", 4) != 0) {
+		return ENXIO;
+	}
+	if (request->req_len != 0 && request->req_data == USER_ADDR_NULL) {
+		return EFAULT;
 	}
 	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);

@@ -11,13 +11,21 @@
 #
 # usage: assemble.sh [OUT_DIR]          (default: ./ios-alioth-k40 beside the kit)
 #   ADB=...        the adb to use (on WSL, Windows' adb.exe works: the script finds the package's own)
-#   SSID=... PSK=...   the Wi-Fi network, instead of being asked
+#   WIFI_SETUP=settings       choose networks on the phone (default; no password embedded)
+#   WIFI_SETUP=preconfigured  ask for a boot-time network (SSID=... PSK=... avoids the prompt)
 #   FW_FROM=DIR    take the fw-* directories from DIR instead of the phone (a second assembly)
 #   SYSIMAGE_FROM=DIR  use an IPSW extraction already made (another kit's source/sysimage)
 set -euo pipefail
 # (2026-11-20, issue #1) what is made here is read by the phone's iOS, whose daemons refuse group-writable files: the
 # same modes whatever the computer's umask (an umask of 002 made every job plist 0664 -- launchd then skipped them)
 umask 022
+WIFI_SETUP=${WIFI_SETUP:-${SSID:+preconfigured}}
+WIFI_SETUP=${WIFI_SETUP:-settings}
+case "$WIFI_SETUP" in
+	settings) INCLUDE_WIFI_NETWORK=0 ;;
+	preconfigured) INCLUDE_WIFI_NETWORK=1 ;;
+	*) echo "assemble: WIFI_SETUP must be settings or preconfigured" >&2; exit 1 ;;
+esac
 KIT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # A kit on a Windows drive (WSL's /mnt/c ...): the work is done in the Linux file system instead -- iOS's file names
 # differ in case only, which a Windows drive cannot keep apart, and it is many times faster -- and only the finished
@@ -114,8 +122,10 @@ s=${SERIAL:-$("$ADB" get-serialno 2> /dev/null | tr -d '\r' || true)}
 mkdir -p "$ROOT/fw-usb"
 [[ "$s" =~ ^[A-Za-z0-9]+$ ]] && echo "$s" > "$ROOT/fw-usb/serial" || rm -f "$ROOT/fw-usb/serial"
 
-log "3/5 the Wi-Fi network iOS joins at every boot"
-if [ ! -f "$ROOT/fw-wifi/network" ] || [ -n "${SSID:-}" ]; then
+log "3/5 Wi-Fi setup: $WIFI_SETUP"
+if [ "$WIFI_SETUP" = settings ]; then
+	echo "Choose a network in Settings > Wi-Fi on the phone; no network password is embedded."
+elif [ ! -f "$ROOT/fw-wifi/network" ] || [ -n "${SSID:-}" ]; then
 	[ -n "${SSID:-}" ] || read -r -p "Wi-Fi name (SSID): " SSID
 	[ -n "${PSK:-}" ] || { read -r -s -p "its password: " PSK; echo; }
 	mkdir -p "$ROOT/fw-wifi"
@@ -123,7 +133,7 @@ if [ ! -f "$ROOT/fw-wifi/network" ] || [ -n "${SSID:-}" ]; then
 fi
 
 log "4/5 the system image and the root disk, with the kit's programs (about an hour, mostly packing 2.3 GB)"
-PREBUILT=1 PREBUILT_DIR="$KIT/prebuilt/userland" bash "$ROOT/devices/redmi-k40/build-userland.sh" > "$KIT/userland.log" 2>&1 ||
+INCLUDE_WIFI_NETWORK=$INCLUDE_WIFI_NETWORK PREBUILT=1 PREBUILT_DIR="$KIT/prebuilt/userland" bash "$ROOT/devices/redmi-k40/build-userland.sh" > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }
 U=$ROOT/out/redmi-k40/userland-build/userland
 [ -f "$U/root.apfs" ] && [ -f "$U/system.apfs" ] || die "no root.apfs / system.apfs (log: $KIT/userland.log)"
@@ -149,10 +159,12 @@ mkdir -p "$OUT/boot" "$OUT/bin" "$OUT/apps"
 # the payload as the one-click script expects it (start.ps1 adds the clock, the camera and the apps' token at boot):
 # "XNUP", the kernel, the root disk, the kernel's arguments -- this phone's verified set, usb=3 (the PC sees an iPhone),
 # touch_exit=0 (five fingers held on the screen do not end iOS: that is the test runs' way out)
-python3 - "$KIT/prebuilt/kernel-k40.bin" "$U/root.apfs" "$ROOT/devices/redmi-k40/boot.args" "$mac" "$OUT/boot/run-payload.bin" "$regions" <<'EOF'
+python3 - "$KIT/prebuilt/kernel-k40.bin" "$U/root.apfs" "$ROOT/devices/redmi-k40/boot.args" "$mac" "$OUT/boot/run-payload.bin" "$regions" "$WIFI_SETUP" <<'EOF'
 import struct, sys
-kernel, root, args, mac, out, regions = sys.argv[1:]
+kernel, root, args, mac, out, regions, wifi_setup = sys.argv[1:]
 words = open(args).read().split()
+words = [w for w in words if not w.startswith('wifi_file=')]
+words.append('wifi_file=' + ('0' if wifi_setup == 'settings' else '1'))
 # (issue #1) this phone's own reserved-memory regions, where they differ from the kernel's built-in ones
 for w in regions.split():
     if not any(x.startswith(w.split('=')[0] + '=') for x in words):
